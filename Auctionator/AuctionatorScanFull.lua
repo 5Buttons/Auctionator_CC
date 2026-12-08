@@ -47,6 +47,58 @@ local gGetAllTotalAuctions
 local gGetAllNumBatchAuctions
 local gGetAllSuccess
 
+local gFSMissing
+local gFSMissingTotal
+local gFSMissingLastCheck = 0
+local gFSMissingFirstLeft, gFSMissingFirstTime
+
+-- GetAuctionItemLink, not GetAuctionItemInfo: the latter sends name queries that fire AUCTION_ITEM_LIST_UPDATE early
+local function Atr_FullScanItemInfoProgress (numReceived)
+
+	local now = GetTime()
+
+	if (gFSMissing == nil) then
+		gFSMissing = {}
+		for i = 1, numReceived do
+			if (not GetAuctionItemLink ("list", i)) then
+				gFSMissing[#gFSMissing + 1] = i
+			end
+		end
+		gFSMissingTotal		= #gFSMissing
+		gFSMissingLastCheck	= now
+		gFSMissingFirstLeft	= gFSMissingTotal
+		gFSMissingFirstTime	= now
+
+	elseif (now - gFSMissingLastCheck >= 1) then
+		gFSMissingLastCheck = now
+		local stillMissing = {}
+		for _, i in ipairs (gFSMissing) do
+			if (not GetAuctionItemLink ("list", i)) then
+				stillMissing[#stillMissing + 1] = i
+			end
+		end
+		gFSMissing = stillMissing
+	end
+
+	local left = #gFSMissing
+
+	if (gFSMissingTotal == 0) then
+		return string.format ("Received %d auctions", numReceived)
+	end
+
+	local text = string.format ("Loading item info: %d%% (%d of %d auctions left)",
+		math.floor ((gFSMissingTotal - left) * 100 / gFSMissingTotal), left, gFSMissingTotal)
+
+	local loaded	= gFSMissingFirstLeft - left
+	local elapsed	= now - gFSMissingFirstTime
+	if (loaded > 0 and elapsed >= 5) then
+		local secsLeft = math.floor (left * elapsed / loaded)
+		text = text..string.format (", about %d:%02d left", math.floor (secsLeft / 60), secsLeft % 60)
+	end
+
+	return text
+end
+
 -----------------------------------------
 
 function Atr_FullScanStart()
@@ -64,7 +116,8 @@ function Atr_FullScanStart()
 		Atr_FullScanDone:Disable();
 	
 		gFullScanPosition = nil
-		
+		gFSMissing = nil
+
 		gFullScanStart = time()
 		
 		gFSNumNullItemNames = 0
@@ -135,7 +188,15 @@ function Atr_FullScanFrameIdle()
 		end
 	end
 		
-	if (gAtr_FullScanState == ATR_FS_STARTED)		then	statusText = "Waiting for auction data..."		end
+	if (gAtr_FullScanState == ATR_FS_STARTED)		then
+		-- > 50: list isn't cleared on query, a normal page has at most 50
+		local numReceived = GetNumAuctionItems("list")
+		if (numReceived and numReceived > 50) then
+			statusText = Atr_FullScanItemInfoProgress (numReceived)
+		else
+			statusText = "Waiting for auction data..."
+		end
+	end
 	if (gAtr_FullScanState == ATR_FS_UPDATING_DB)	then	statusText = "Updating database."			end
 	if (gAtr_FullScanState == ATR_FS_CLEANING_UP)	then	statusText = "Scan complete!"				end
 	if (gAtr_FullScanState == ATR_FS_ANALYZING) 	then	--statusText = "Analyzing data"				end
@@ -156,7 +217,7 @@ function Atr_FullScanFrameIdle()
 	
 	local btext = Atr_FullScanStatus:GetText ();
 	if (btext and statusText) then
-		Atr_FullScanStatus:SetText (string.format (statusText.." (%s)", Atr_FullScan_GetDurString()));
+		Atr_FullScanStatus:SetText (statusText..string.format (" (%s)", Atr_FullScan_GetDurString()));
 	end
 	
 	return true;
@@ -171,7 +232,8 @@ function Atr_FullScanAnalyze()
 
 	local numBatchAuctions, totalAuctions, returnedTotalAuction = Atr_GetNumAuctionItems("list");
 
-	if (totalAuctions ~= returnedTotalAuction) then
+	-- GetAll is capped server-side (AC: 55,000)
+	if (totalAuctions ~= returnedTotalAuction or (not gDoSlowScan and numBatchAuctions < returnedTotalAuction)) then
 		gGetAllTotalAuctions	= returnedTotalAuction
 		gGetAllNumBatchAuctions	= numBatchAuctions
 		gGetAllSuccess			= false
@@ -503,8 +565,8 @@ function Atr_FullScanMoreDetails ()
 
 	if (not gGetAllSuccess) then
 		zc.msg (" ");
-		zc.msg_anm ("|cffff3333Warning:|r Blizzard server failed to return all items: ", gGetAllTotalAuctions, gGetAllNumBatchAuctions);
-		zc.msg_anm ("You might want to try slow scanning.");
+		zc.msg_anm (string.format ("|cffff3333Warning:|r server returned only %d of %d auctions.", gGetAllNumBatchAuctions or 0, gGetAllTotalAuctions or 0));
+		zc.msg_anm ("Hold Ctrl and click Start Scanning to run a slow scan, which has no cap.");
 	end
 		
 	zc.msg (" ");
